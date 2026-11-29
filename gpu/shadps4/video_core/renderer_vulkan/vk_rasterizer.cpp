@@ -1018,6 +1018,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         return;
     }
     PrepareUiDraw(pipeline);
+    if (ExecuteGraphicsShaderHLE(pipeline, regs, cb_descs[0].first, target_scale, *this)) {
+        bind_prepared = nullptr;
+        ResetBindings(true);
+        return;
+    }
     const PreparedDraw* draw_prepared = bind_prepared;
     // bbport: vertex and index buffers are resolved while the helper binds textures (their
     // commands are recorded after BeginRendering, as before).

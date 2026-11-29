@@ -1,0 +1,150 @@
+// SPDX-FileCopyrightText: Copyright 2026 yharnam-pc
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_vote : enable
+
+// HLE compute replacement for Bloodborne PS 0x11ffdfb5:
+// 13-tap 2D diamond bilateral depth-aware shadow mask blur (stride-2 offsets +/-2, +/-4).
+//
+// Two exact optimizations:
+// 1. Uniform-alpha fast path: if all 40x24 texels in the tile share the same shadow alpha
+//    (exact mathematical identity: C * sum(w) / sum(w) == C), skip all depth divides,
+//    all 12 exp2() SFU calls, and the entire bilateral loop.
+// 2. On edge tiles, decode inv_u = 1/(proj_a - d) once per loaded texel (~1.875x instead
+//    of 13x) and use the exact cancellation (z0 - zi)/z0 == 1 - u0 * inv_ui.
+
+layout(local_size_x = 32, local_size_y = 16, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D u_src;
+layout(binding = 1, rgba8) uniform writeonly image2D u_dst;
+
+layout(push_constant) uniform Push {
+    uvec2 dims;
+    float proj_a;
+    float neg_proj_b;
+    vec4 w0; // weights[0..3]
+    vec4 w1; // weights[4..7]
+    vec4 w2; // weights[8..11]
+} pc;
+
+shared uint s_px[24][40];
+shared float s_r[24][40];
+shared uint s_has_edge;
+shared uint s_ref_a;
+
+float decode_u(vec3 rgb) {
+    float d = rgb.b + rgb.g * 0.00392156886 + rgb.r * 1.53787005e-05;
+    return pc.proj_a - d;
+}
+
+void main() {
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint tid = ly * 32u + lx;
+    ivec2 max_c = ivec2(pc.dims) - ivec2(1);
+    ivec2 base = ivec2(gl_WorkGroupID.xy) * ivec2(32, 16) - ivec2(4, 4);
+    ivec2 gcoord = ivec2(gl_WorkGroupID.xy) * ivec2(32, 16) + ivec2(lx, ly);
+
+    // 1. Cooperative load of 40x24 tile (512 interior + 448 halo = 960 pixels).
+    vec4 center = texelFetch(u_src, clamp(gcoord, ivec2(0), max_c), 0);
+    uint c_u32 = packUnorm4x8(center);
+    s_px[ly + 4u][lx + 4u] = c_u32;
+
+    if (tid == 0u) {
+        s_has_edge = 0u;
+        s_ref_a = c_u32 >> 24u;
+    }
+
+    uint h_tx = 0u, h_ty = 0u;
+    vec4 h = vec4(0.0);
+    uint h_u32 = c_u32;
+    if (tid < 448u) {
+        if (tid < 160u) {
+            h_ty = (tid * 1639u) >> 16u;
+            h_tx = tid - h_ty * 40u;
+        } else if (tid < 320u) {
+            uint k = tid - 160u;
+            uint r = (k * 1639u) >> 16u;
+            h_ty = 20u + r;
+            h_tx = k - r * 40u;
+        } else if (tid < 384u) {
+            uint k = tid - 320u;
+            h_ty = 4u + (k >> 2u);
+            h_tx = k & 3u;
+        } else {
+            uint k = tid - 384u;
+            h_ty = 4u + (k >> 2u);
+            h_tx = 36u + (k & 3u);
+        }
+        ivec2 hc = clamp(base + ivec2(h_tx, h_ty), ivec2(0), max_c);
+        h = texelFetch(u_src, hc, 0);
+        h_u32 = packUnorm4x8(h);
+        s_px[h_ty][h_tx] = h_u32;
+    }
+
+    barrier();
+
+    // 2. Exact uniform-alpha check across the entire 40x24 tile.
+    uint ref_a = s_ref_a;
+    bool diff = ((c_u32 >> 24u) != ref_a) || ((h_u32 >> 24u) != ref_a);
+    if (subgroupAny(diff)) {
+        if (subgroupElect()) {
+            atomicOr(s_has_edge, 1u);
+        }
+    }
+
+    barrier();
+
+    if (s_has_edge == 0u) {
+        if (uint(gcoord.x) < pc.dims.x && uint(gcoord.y) < pc.dims.y) {
+            imageStore(u_dst, gcoord, center);
+        }
+        return;
+    }
+
+    // 3. Edge tile: decode reciprocal depth denominator once per loaded texel.
+    float u0 = decode_u(center.rgb);
+    s_r[ly + 4u][lx + 4u] = 1.0 / u0;
+    if (tid < 448u) {
+        s_r[h_ty][h_tx] = 1.0 / decode_u(h.rgb);
+    }
+
+    barrier();
+
+    if (uint(gcoord.x) >= pc.dims.x || uint(gcoord.y) >= pc.dims.y) {
+        return;
+    }
+
+    int cx = int(lx) + 4;
+    int cy = int(ly) + 4;
+    float a_sum = float(c_u32 >> 24u);
+    float w_sum = 1.0;
+    // -100.0 / ln(2) = -144.26950408889634
+    const float k_neg_100_over_ln2 = -144.269504;
+
+    #define TAP(DX, DY, W) { \
+        float rel = 1.0 - u0 * s_r[cy + (DY)][cx + (DX)]; \
+        float bw = (W) * exp2(rel * rel * k_neg_100_over_ln2); \
+        a_sum += float(s_px[cy + (DY)][cx + (DX)] >> 24u) * bw; \
+        w_sum += bw; \
+    }
+
+    TAP( 0, -4, pc.w0.x)
+    TAP(-2, -2, pc.w0.y)
+    TAP( 0, -2, pc.w0.z)
+    TAP( 2, -2, pc.w0.w)
+    TAP(-4,  0, pc.w1.x)
+    TAP(-2,  0, pc.w1.y)
+    TAP( 2,  0, pc.w1.z)
+    TAP( 4,  0, pc.w1.w)
+    TAP(-2,  2, pc.w2.x)
+    TAP( 0,  2, pc.w2.y)
+    TAP( 2,  2, pc.w2.z)
+    TAP( 0,  4, pc.w2.w)
+
+    #undef TAP
+
+    imageStore(u_dst, gcoord, vec4(center.rgb, (a_sum / w_sum) * 0.00392156886));
+}
